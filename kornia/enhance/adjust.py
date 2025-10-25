@@ -31,7 +31,7 @@ from kornia.core.check import (
     KORNIA_CHECK_IS_TENSOR,
 )
 from kornia.utils.helpers import _torch_histc_cast
-from kornia.utils.image import perform_keep_shape_image, perform_keep_shape_video
+from kornia.utils.image import _to_bcdhw, _to_bchw, perform_keep_shape_image, perform_keep_shape_video
 
 
 def adjust_saturation_raw(image: Tensor, factor: Union[float, Tensor]) -> Tensor:
@@ -905,7 +905,7 @@ def _blend_one(input1: Tensor, input2: Tensor, factor: Tensor) -> Tensor:
     return torch.clamp(res, 0, 1)
 
 
-def _build_lut(histo: Tensor, step: Tensor) -> Tensor:
+def _build_lut(histo: Tensor, step: Tensor, bins: int) -> Tensor:
     # Compute the cumulative sum, shifting by step // 2
     # and then normalization by step.
     step_trunc = torch.div(step, 2, rounding_mode="trunc")
@@ -914,63 +914,106 @@ def _build_lut(histo: Tensor, step: Tensor) -> Tensor:
     lut = torch.cat([torch.zeros(1, device=lut.device, dtype=lut.dtype), lut[:-1]])
     # Clip the counts to be in range.  This is done
     # in the C code for image.point.
-    return torch.clamp(lut, 0, 255)
+    return torch.clamp(lut, 0, bins - 1)
 
 
-# Code taken from: https://github.com/pytorch/vision/pull/796
-def _scale_channel(im: Tensor) -> Tensor:
-    r"""Scale the data in the channel to implement equalize.
+def _scale_unit_channel(im: Tensor, bins: int) -> Tensor:
+    r"""Equalize a single channel with values in ``[0, 1]``."""
+    bins = int(bins)
+    if bins <= 1:
+        raise ValueError("`bins` must be greater than 1.")
 
-    Args:
-        im: image tensor with shapes like :math:`(H, W)` or :math:`(D, H, W)`.
+    scale = float(bins - 1)
+    im_scaled = im * scale
+    histo = _torch_histc_cast(im_scaled, bins=bins, min=0.0, max=scale)
+    nonzero_histo = histo[histo != 0]
 
-    Returns:
-        image tensor with the batch in the zero position.
+    if nonzero_histo.numel() == 0:
+        return im.clone()
 
-    """
-    min_ = im.min()
-    max_ = im.max()
-
-    if min_.item() < 0.0 and not torch.isclose(min_, torch.as_tensor(0.0, dtype=min_.dtype)):
-        raise ValueError(f"Values in the input tensor must greater or equal to 0.0. Found {min_.item()}.")
-
-    if max_.item() > 1.0 and not torch.isclose(max_, torch.as_tensor(1.0, dtype=max_.dtype)):
-        raise ValueError(f"Values in the input tensor must lower or equal to 1.0. Found {max_.item()}.")
-
-    ndims = len(im.shape)
-    if ndims not in (2, 3):
-        raise TypeError(f"Input tensor must have 2 or 3 dimensions. Found {ndims}.")
-
-    im = im * 255.0
-    # Compute the histogram of the image channel.
-    histo = _torch_histc_cast(im, bins=256, min=0, max=255)
-    # For the purposes of computing the step, filter out the nonzeros.
-    nonzero_histo = torch.reshape(histo[histo != 0], [-1])
-    step = torch.div(torch.sum(nonzero_histo) - nonzero_histo[-1], 255, rounding_mode="trunc")
-
-    # If step is zero, return the original image.  Otherwise, build
-    # lut from the full histogram and step and then index from it.
+    step = torch.div(torch.sum(nonzero_histo) - nonzero_histo[-1], scale, rounding_mode="trunc")
     if step == 0:
-        result = im
-    else:
-        # can't index using 2d index. Have to flatten and then reshape
-        result = torch.gather(_build_lut(histo, step), 0, im.flatten().long())
-        result = result.reshape_as(im)
+        # No contrast in the channel, return the original data.
+        return im.clone()
 
-    return result / 255.0
+    lut = _build_lut(histo, step, bins=bins)
+    indices = torch.clamp(im_scaled.floor().to(torch.long), 0, bins - 1)
+    result = torch.gather(lut, 0, indices.reshape(-1)).reshape_as(im_scaled)
+    return result / scale
+
+
+def _equalize_channel(
+    channel: Tensor,
+    bins: Optional[int],
+    minimum: Optional[Union[float, int]],
+    maximum: Optional[Union[float, int]],
+) -> Tensor:
+    r"""Equalize a single channel tensor, preserving the original value range."""
+    orig_dtype = channel.dtype
+    if bins is None and torch.is_floating_point(channel):
+        raise ValueError("`bins` must be provided for floating point inputs.")
+
+    working_dtype = channel.dtype if channel.dtype in (torch.float32, torch.float64) else torch.float32
+    channel_float = channel.to(working_dtype)
+
+    min_val = (
+        torch.as_tensor(minimum, dtype=working_dtype, device=channel.device)
+        if minimum is not None
+        else channel_float.amin()
+    )
+    max_val = (
+        torch.as_tensor(maximum, dtype=working_dtype, device=channel.device)
+        if maximum is not None
+        else channel_float.amax()
+    )
+
+    if bins is None:
+        dynamic = max_val - min_val
+        bins = int(dynamic.to(torch.float32).item()) + 1
+
+    if bins <= 1:
+        raise ValueError("`bins` must be greater than 1.")
+
+    if torch.isclose(max_val, min_val):
+        return torch.clamp(channel_float, min_val, max_val).to(orig_dtype)
+
+    clamped = torch.clamp(channel_float, min_val, max_val)
+    normalized = (clamped - min_val) / (max_val - min_val)
+    normalized = torch.clamp(normalized, 0.0, 1.0)
+
+    equalized = _scale_unit_channel(normalized, bins=bins)
+    equalized = equalized * (max_val - min_val) + min_val
+    return equalized.to(orig_dtype)
+
+
+def _equalize_tensor(
+    input_tensor: Tensor,
+    bins: Optional[int],
+    minimum: Optional[Union[float, int]],
+    maximum: Optional[Union[float, int]],
+) -> Tensor:
+    equalized_channels = [
+        _equalize_channel(channel, bins=bins, minimum=minimum, maximum=maximum) for channel in input_tensor
+    ]
+    return torch.stack(equalized_channels)
 
 
 @perform_keep_shape_image
-def equalize(input: Tensor) -> Tensor:
+def equalize(
+    input: Tensor,
+    bins: Optional[int] = 256,
+    minimum: Optional[Union[float, int]] = 0.0,
+    maximum: Optional[Union[float, int]] = 1.0,
+) -> Tensor:
     r"""Apply equalize on the input tensor.
 
     .. image:: _static/img/equalize.png
 
-    Implements Equalize function from PIL using PyTorch ops based on uint8 format:
-    https://github.com/tensorflow/tpu/blob/5f71c12a020403f863434e96982a840578fdd127/models/official/efficientnet/autoaugment.py#L355
-
     Args:
         input: image tensor to equalize with shape :math:`(*, C, H, W)`.
+        bins: number of histogram bins to use. If set to ``None`` for integer inputs, it is inferred from the value range.
+        minimum: minimum value considered when building the histogram. If ``None`` it will be derived from the data.
+        maximum: maximum value considered when building the histogram. If ``None`` it will be derived from the data.
 
     Returns:
         Equalized image tensor with shape :math:`(*, C, H, W)`.
@@ -981,37 +1024,37 @@ def equalize(input: Tensor) -> Tensor:
         torch.Size([1, 2, 3, 3])
 
     """
-    res = []
-    for image in input:
-        # Assumes RGB for now.  Scales each channel independently
-        # and then stacks the result.
-        scaled_image = torch.stack([_scale_channel(image[i, :, :]) for i in range(len(image))])
-        res.append(scaled_image)
-    return torch.stack(res)
+    input_bchw = _to_bchw(input)
+    equalized = torch.stack(
+        [_equalize_tensor(image, bins=bins, minimum=minimum, maximum=maximum) for image in input_bchw]
+    )
+    return equalized
 
 
 @perform_keep_shape_video
-def equalize3d(input: Tensor) -> Tensor:
+def equalize3d(
+    input: Tensor,
+    bins: Optional[int] = 256,
+    minimum: Optional[Union[float, int]] = 0.0,
+    maximum: Optional[Union[float, int]] = 1.0,
+) -> Tensor:
     r"""Equalize the values for a 3D volumetric tensor.
-
-    Implements Equalize function for a sequence of images using PyTorch ops based on uint8 format:
-    https://github.com/tensorflow/tpu/blob/master/models/official/efficientnet/autoaugment.py#L352
 
     Args:
         input: image tensor with shape :math:`(*, C, D, H, W)` to equalize.
+        bins: number of histogram bins to use. If set to ``None`` for integer inputs, it is inferred from the value range.
+        minimum: minimum value considered when building the histogram. If ``None`` it will be derived from the data.
+        maximum: maximum value considered when building the histogram. If ``None`` it will be derived from the data.
 
     Returns:
         Equalized volume with shape :math:`(B, C, D, H, W)`.
 
     """
-    res = []
-    for volume in input:
-        # Assumes RGB for now.  Scales each channel independently
-        # and then stacks the result.
-        scaled_input = torch.stack([_scale_channel(volume[i, :, :, :]) for i in range(len(volume))])
-        res.append(scaled_input)
-
-    return torch.stack(res)
+    input_bcdhw = _to_bcdhw(input)
+    equalized = torch.stack(
+        [_equalize_tensor(volume, bins=bins, minimum=minimum, maximum=maximum) for volume in input_bcdhw]
+    )
+    return equalized
 
 
 def invert(image: Tensor, max_val: Optional[Tensor] = None) -> Tensor:

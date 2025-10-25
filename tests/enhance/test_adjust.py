@@ -848,6 +848,28 @@ class TestEqualize(BaseTester):
 
         self.assert_close(f(inputs), expected, low_tolerance=True)
 
+    def test_equalize_wide_range(self, device, dtype):
+        bs, channels, height, width = 1, 1, 20, 20
+        inputs = torch.linspace(0, 255, steps=height * width, device=device, dtype=dtype).view(
+            bs, channels, height, width
+        )
+
+        normalized = (inputs / 255.0).to(dtype)
+        expected = kornia.enhance.equalize(normalized).mul(255.0)
+
+        actual = kornia.enhance.equalize(inputs, minimum=0.0, maximum=255.0)
+        self.assert_close(actual, expected, atol=1e-3, rtol=1e-3)
+
+    def test_equalize_auto_range(self, device, dtype):
+        inputs = torch.linspace(5, 35, steps=64, device=device, dtype=dtype).view(1, 1, 8, 8)
+
+        min_val, max_val = inputs.amin(), inputs.amax()
+        normalized = ((inputs - min_val) / (max_val - min_val)).to(dtype)
+        expected = kornia.enhance.equalize(normalized, bins=256).mul(max_val - min_val).add(min_val)
+
+        actual = kornia.enhance.equalize(inputs, bins=256, minimum=None, maximum=None)
+        self.assert_close(actual, expected, atol=1e-3, rtol=1e-3)
+
     def test_gradcheck(self, device):
         bs, channels, height, width = 1, 2, 3, 3
         inputs = torch.ones(bs, channels, height, width, device=device, dtype=torch.float64)
@@ -907,6 +929,29 @@ class TestEqualize3D(BaseTester):
         f = kornia.enhance.equalize3d
 
         self.assert_close(f(inputs3d), expected, low_tolerance=True)
+
+    def test_equalize3d_wide_range(self, device, dtype):
+        bs, channels, depth, height, width = 1, 1, 6, 10, 10
+        values = torch.linspace(0, 1023, steps=depth * height * width, device=device, dtype=dtype)
+        inputs3d = values.view(bs, channels, depth, height, width)
+
+        normalized = (inputs3d / 1023.0).to(dtype)
+        expected = kornia.enhance.equalize3d(normalized).mul(1023.0)
+
+        actual = kornia.enhance.equalize3d(inputs3d, minimum=0.0, maximum=1023.0)
+        self.assert_close(actual, expected, atol=1e-3, rtol=1e-3)
+
+    def test_equalize3d_auto_range(self, device, dtype):
+        bs, channels, depth, height, width = 1, 1, 3, 4, 4
+        values = torch.linspace(10, 42, steps=depth * height * width, device=device, dtype=dtype)
+        inputs3d = values.view(bs, channels, depth, height, width)
+
+        min_val, max_val = inputs3d.amin(), inputs3d.amax()
+        normalized = ((inputs3d - min_val) / (max_val - min_val)).to(dtype)
+        expected = kornia.enhance.equalize3d(normalized, bins=256).mul(max_val - min_val).add(min_val)
+
+        actual = kornia.enhance.equalize3d(inputs3d, bins=256, minimum=None, maximum=None)
+        self.assert_close(actual, expected, atol=1e-3, rtol=1e-3)
 
     def test_equalize3d_batch(self, device, dtype):
         bs, channels, depth, height, width = 2, 3, 6, 10, 10
