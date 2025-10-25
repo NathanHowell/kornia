@@ -974,8 +974,10 @@ def _equalize_channel(
     if bins <= 1:
         raise ValueError("`bins` must be greater than 1.")
 
-    if torch.isclose(max_val, min_val):
-        return torch.clamp(channel_float, min_val, max_val).to(orig_dtype)
+    atol = torch.finfo(working_dtype).eps * 10
+    if torch.isclose(max_val, min_val, atol=atol, rtol=1e-4):
+        # no perceptible dynamic range, just return the original data to preserve gradients
+        return channel.to(orig_dtype)
 
     clamped = torch.clamp(channel_float, min_val, max_val)
     normalized = (clamped - min_val) / (max_val - min_val)
@@ -986,24 +988,61 @@ def _equalize_channel(
     return equalized.to(orig_dtype)
 
 
-def _equalize_tensor(
+def _equalize_channels_last(
     input_tensor: Tensor,
     bins: Optional[int],
     minimum: Optional[Union[float, int]],
     maximum: Optional[Union[float, int]],
 ) -> Tensor:
-    equalized_channels = [
-        _equalize_channel(channel, bins=bins, minimum=minimum, maximum=maximum) for channel in input_tensor
-    ]
-    return torch.stack(equalized_channels)
+    if input_tensor.numel() == 0:
+        return input_tensor
+
+    channels = []
+    for idx in range(input_tensor.shape[-1]):
+        channel = input_tensor[..., idx]
+        channels.append(_equalize_channel(channel, bins=bins, minimum=minimum, maximum=maximum))
+    return torch.stack(channels, dim=-1)
+
+
+def _equalize_batch(
+    input_tensor: Tensor,
+    per_channel: bool = True,
+    per_image: bool = True,
+    bins: Optional[int] = None,
+    minimum: Optional[Union[float, int]] = None,
+    maximum: Optional[Union[float, int]] = None,
+) -> Tensor:
+    if per_image:
+        return torch.stack(
+            [
+                _equalize_batch(
+                    sample,
+                    per_channel=per_channel,
+                    per_image=False,
+                    bins=bins,
+                    minimum=minimum,
+                    maximum=maximum,
+                )
+                for sample in input_tensor
+            ]
+        )
+
+    if per_channel:
+        return _equalize_channels_last(input_tensor, bins=bins, minimum=minimum, maximum=maximum)
+
+    # Equalize across channels collectively by flattening the channel dimension.
+    flat_shape = input_tensor.shape[:-1] + (-1,)
+    flattened = input_tensor.reshape(flat_shape)
+    equalized = _equalize_channel(flattened, bins=bins, minimum=minimum, maximum=maximum)
+    return equalized.reshape_as(input_tensor)
 
 
 @perform_keep_shape_image
 def equalize(
     input: Tensor,
     bins: Optional[int] = 256,
-    minimum: Optional[Union[float, int]] = 0.0,
-    maximum: Optional[Union[float, int]] = 1.0,
+    minimum: Optional[Union[float, int]] = None,
+    maximum: Optional[Union[float, int]] = None,
 ) -> Tensor:
     r"""Apply equalize on the input tensor.
 
@@ -1025,18 +1064,17 @@ def equalize(
 
     """
     input_bchw = _to_bchw(input)
-    equalized = torch.stack(
-        [_equalize_tensor(image, bins=bins, minimum=minimum, maximum=maximum) for image in input_bchw]
-    )
-    return equalized
+    input_bhwc = input_bchw.permute(0, 2, 3, 1)
+    equalized = _equalize_batch(input_bhwc, per_channel=True, per_image=True, bins=bins, minimum=minimum, maximum=maximum)
+    return equalized.permute(0, 3, 1, 2)
 
 
 @perform_keep_shape_video
 def equalize3d(
     input: Tensor,
     bins: Optional[int] = 256,
-    minimum: Optional[Union[float, int]] = 0.0,
-    maximum: Optional[Union[float, int]] = 1.0,
+    minimum: Optional[Union[float, int]] = None,
+    maximum: Optional[Union[float, int]] = None,
 ) -> Tensor:
     r"""Equalize the values for a 3D volumetric tensor.
 
@@ -1051,10 +1089,16 @@ def equalize3d(
 
     """
     input_bcdhw = _to_bcdhw(input)
-    equalized = torch.stack(
-        [_equalize_tensor(volume, bins=bins, minimum=minimum, maximum=maximum) for volume in input_bcdhw]
+    input_bdwhc = input_bcdhw.permute(0, 2, 3, 4, 1)
+    equalized = _equalize_batch(
+        input_bdwhc,
+        per_channel=True,
+        per_image=True,
+        bins=bins,
+        minimum=minimum,
+        maximum=maximum,
     )
-    return equalized
+    return equalized.permute(0, 4, 1, 2, 3)
 
 
 def invert(image: Tensor, max_val: Optional[Tensor] = None) -> Tensor:
